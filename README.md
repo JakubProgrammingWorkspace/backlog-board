@@ -323,6 +323,7 @@ it yourself if the team should share settings):
 | Key | Default | Meaning |
 |---|---|---|
 | `port` | `3201` | Board server port. Precedence: `--port` flag > this file > default. |
+| `host` | `"127.0.0.1"` | Address the server binds. `"0.0.0.0"` opens the board to the local network. The board has no auth, so anyone who can reach it can read it. Restart the server after a change. |
 | `review_after_days` | `1` | Age in working days (from `updated:`, weekends excluded) after which a `review` task auto-promotes to `done`. |
 | `team` | `false` | One switch for shared repos: makes `review_auto_accept`, `archive_enabled` and `auto_commit` default to `false`, so no teammate's board edits or commits task files on its own. Any of those keys set explicitly still wins. |
 | `review_auto_accept` | `true` (`false` with `team`) | Turns the automatic review-acceptance sweep off — `review` becomes a hard human-only gate. |

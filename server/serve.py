@@ -356,6 +356,12 @@ def configured_port(backlog_dir: Path):
         return None
 
 
+def configured_host(backlog_dir: Path) -> str:
+    """Read {"host": "0.0.0.0"} from board.config.json — the bind address. Defaults to
+    loopback; the board has no auth, so anything wider exposes it to that network."""
+    return str(_read_config(backlog_dir).get("host") or "127.0.0.1")
+
+
 def configured_archive_days(backlog_dir: Path):
     """Read {"archive_after_days": N} from board.config.json, if present."""
     days = _read_config(backlog_dir).get("archive_after_days")
@@ -1081,7 +1087,7 @@ def make_server(project_root: Path, backlog_dir: Path, port: int):
     """Build the HTTPServer + its BoardState. Callers are expected to have already
     confirmed the port is free (_port_free) — this doesn't fall back to a different one."""
     state = BoardState(project_root, backlog_dir)
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), BoardRequestHandler)
+    httpd = ThreadingHTTPServer((configured_host(backlog_dir), port), BoardRequestHandler)
     httpd.board_state = state  # type: ignore[attr-defined]
     return httpd, state
 
