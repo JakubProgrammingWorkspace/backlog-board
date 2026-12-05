@@ -1,7 +1,7 @@
 {
   "name": "backlog-board",
   "description": "Markdown-native epic/task/ADR tracker with a live, read-only board server (search, filters, SSE live-reload). No MCP, stdlib-only Python server, no build step.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": {
     "name": "Jakub"
   },
@@ -25,6 +25,11 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/server/serve.py\" --active-sessions --quiet",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/server/serve.py\" --bus-hook SessionStart --quiet",
+            "timeout": 5
           }
         ]
       }
@@ -37,6 +42,11 @@
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/server/serve.py\" --session-end --quiet",
             "timeout": 5,
             "statusMessage": "Stopping backlog board (if this was the last session)..."
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/server/serve.py\" --bus-hook SessionEnd --quiet",
+            "timeout": 5
           }
         ]
       }
@@ -47,6 +57,22 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/server/serve.py\" --context-nudge --quiet",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/server/serve.py\" --bus-hook UserPromptSubmit --quiet",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/server/serve.py\" --bus-hook PostToolUse --quiet",
             "timeout": 5
           }
         ]

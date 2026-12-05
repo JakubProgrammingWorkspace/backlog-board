@@ -43,6 +43,7 @@
     <button type="button" class="tab active" data-tab="board">Board</button>
     <button type="button" class="tab" data-tab="epics">Epics</button>
     <button type="button" class="tab" data-tab="adr">ADR</button>
+    <button type="button" class="tab" data-tab="activity">Activity</button>
     <button type="button" class="tab" data-tab="manual">Manual</button>
   </nav>
 </header>
@@ -56,6 +57,12 @@
   </section>
   <section id="tab-adr" class="tab-panel">
     <article id="adr-body" class="adr-body markdown-body"></article>
+  </section>
+  <section id="tab-activity" class="tab-panel">
+    <div class="activity">
+      <aside id="activity-sessions" class="activity-sessions"></aside>
+      <ol id="activity-feed" class="activity-feed"></ol>
+    </div>
   </section>
   <section id="tab-manual" class="tab-panel">
     <article class="adr-body markdown-body manual">
@@ -168,6 +175,9 @@
   "nudge_every_tokens": 25000,
   "require_deferral_links": false
 }</pre>
+      <h2>Several sessions and teams</h2>
+      <p>Parallel agent sessions on one machine coordinate through a shared bus: messages, named locks (for example <code>docker-tests</code>) and an automatically chosen lead. Agents use <code>build.py --say</code>, <code>--lock</code>, <code>--overlap</code> and <code>--inbox</code>; the <b>Activity</b> tab shows sessions, locks and the message feed. Subagents belong to their parent session and do not use the bus.</p>
+      <p><b>Teams on several machines:</b> the bus is local to one machine, so teammates&rsquo; sessions cannot see each other&rsquo;s locks or messages. Sharing needs a chat bridge (Telegram, Discord, Slack, Google Chat outgoing-only, or Signal) that forwards messages marked for the team and writes incoming ones onto the local bus. It is <b>not built yet</b>; the README section &ldquo;Teams: what it takes to share the bus&rdquo; lists the steps.</p>
       <p>To use a different folder than <code>backlog/</code>, put <code>{"dir": "name"}</code> in <code>.backlogrc.json</code> at the project root.</p>
     </article>
   </section>

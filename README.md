@@ -264,7 +264,8 @@ it back on).
   Commit it with `git add -f backlog/board.config.json` if the team should share it.
 - A task's `status` lives in its file, so it is per branch; the board shows what is
   checked out. Live claims (below) are per clone, so they don't cross machines, and
-  there is no assignee field.
+  there is no assignee field. Locks, messages and the lead are per machine too; see
+  "Teams: what it takes to share the bus" below.
 
 ### Several agents at once
 
@@ -275,6 +276,72 @@ session holds, and the board shows the branch on the card. If two sessions share
 working tree, the later one moves into a `task/<id>` worktree. Claims disappear when
 the Claude process exits. A linked worktree reads the main worktree's
 `board.config.json` and `.backlogrc.json`, so settings follow you into it.
+
+**Session bus.** Sessions also talk through two more files in the git common dir:
+`backlog-sessions.json` (live sessions + named locks) and `backlog-bus.jsonl` (message
+log). Hooks register a session at start, deliver other sessions' messages on the next
+prompt, and remove it at end. `build.py --say "..."`, `--inbox`, `--sessions`,
+`--lock NAME --note why [--db NAME]` / `--unlock NAME` (e.g. `docker-tests`), and
+`--overlap [files] [--db NAME]` are the agent commands. `--overlap` checks other
+sessions, all git worktrees, their uncommitted and committed files, held locks and
+database-touching files, and ends in `SAFE`, `WARN` (merge-conflict risk) or `RISK`
+(can break a running test or shared database). The agent makes the call: it isolates
+with its own worktree, docker project and database, or waits, without asking you.
+The **lead** is just the oldest live session; when it exits the next-oldest takes over,
+announced on the bus. Dead processes drop their sessions and locks automatically. The
+board's **Activity** tab shows sessions, locks and the message feed. Set
+`"bus_live": true` in `board.config.json` to also deliver messages after every tool call
+(otherwise only on prompt submit). Kinds: `note`, `fact`, `warning`, `result` (auto-tagged with the commit it ran on),
+`question`, `reply`, `handoff`, `intent`; only these (plus lock/unlock) reach agents,
+capped per injection. `join`/`leave`/`lead` show on the board only. Subagents belong to
+their parent session and don't use the bus. Idle time comes from the modification time
+of Claude's own session transcript (contents are never read or sent to the board); the
+lead is the oldest session active in the last 30 minutes. Three small pid registries now exist (`.board-sessions` for the server, claims, and the bus
+sessions file); merging them is a possible later cleanup, deliberately not done because
+`.board-sessions` decides when the server stops. Messages carry `user`/`origin`/`visibility` fields,
+reserved so a chat bridge (Telegram, Discord, Signal) can later relay team traffic.
+
+### Teams: what it takes to share the bus (not built yet)
+
+The bus (messages, locks, lead) is **local to one machine**. Git shares only task files,
+so teammates' sessions cannot see each other's locks, claims or messages. Making that
+work needs a chat app as the transport; nothing below exists in the plugin yet, only
+the message format is ready for it (`id` is globally unique, and `user`, `origin`,
+`visibility` are reserved fields).
+
+What has to be done:
+
+1. **Choose the chat app and create a bot for it.**
+   - Telegram: create a bot with BotFather, add it to the team group, note the chat id.
+   - Discord: a webhook for outgoing messages, a bot token to read incoming ones.
+   - Slack: an app with a bot token and one channel.
+   - Google Chat: a webhook handles outgoing only. Reading incoming messages needs a
+     Chat app with a public HTTPS endpoint (or Pub/Sub), so expect outgoing-only.
+   - Signal: self-hosted `signal-cli`.
+2. **Write the bridge** — a separate, optional process (stdlib `urllib`, no new
+   dependency), one per machine, started like the board server. It
+   - tails `backlog-bus.jsonl` and posts messages marked `visibility: "team"` to the channel;
+   - polls the channel and appends incoming messages to the local bus with
+     `origin: "<app>"`, `user: "<name>"` and the original message `id` (so repeats are dropped);
+   - never forwards a message whose `origin` is not `local`, which prevents echo loops.
+3. **Add the plugin pieces the bridge needs:**
+   - `build.py --say ... --team`, because agents can only post local messages today;
+   - a config list of kinds that are shared automatically (for example `warning`,
+     `result`, `handoff`, `lock`, `unlock`);
+   - a `user` and `origin` badge on the Activity tab, and a `bridge` block in
+     `board.config.json`: `{"type": "telegram", "token": "...", "chat_id": "...", "user": "anna"}`.
+4. **Show remote state as advice, not enforcement.** Remote locks and `intent` messages
+   (with `--files`) are folded into `--overlap`, so an agent sees "anna's session holds
+   `docker-tests`" or "anna is editing `src/db.py`". `--overlap` still cannot inspect a
+   teammate's worktree, so it only knows what they posted.
+5. **Decide the rules as a team.** One channel per repository, who may join it, and
+   that branch names, file paths and note text leave the machine once a message is
+   marked `team`. Everything else stays local.
+6. **Keep secrets out of git.** The token lives in `backlog/board.config.json`, which is
+   gitignored. Do not commit it, and do not put credentials or customer data into messages.
+
+Until then, teams coordinate the old way: random IDs, per-branch `status`, and the
+convention under "Working in a team".
 
 ## Updating
 
@@ -324,6 +391,7 @@ it yourself if the team should share settings):
 |---|---|---|
 | `port` | `3201` | Board server port. Precedence: `--port` flag > this file > default. |
 | `host` | `"127.0.0.1"` | Address the server binds. `"0.0.0.0"` opens the board to the local network. The board has no auth, so anyone who can reach it can read it. Restart the server after a change. |
+| `bus_live` | `false` | Deliver bus messages from other sessions after every tool call (PostToolUse), not only on prompt submit. |
 | `review_after_days` | `1` | Age in working days (from `updated:`, weekends excluded) after which a `review` task auto-promotes to `done`. |
 | `team` | `false` | One switch for shared repos: makes `review_auto_accept`, `archive_enabled` and `auto_commit` default to `false`, so no teammate's board edits or commits task files on its own. Any of those keys set explicitly still wins. |
 | `review_auto_accept` | `true` (`false` with `team`) | Turns the automatic review-acceptance sweep off — `review` becomes a hard human-only gate. |

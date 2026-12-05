@@ -35,6 +35,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_PORT = 3201
 CONFIG_FILENAME = "board.config.json"
+SESSIONS_NAME = "backlog-sessions.json"  # multi-session registry + locks, see build.py
+BUS_NAME = "backlog-bus.jsonl"  # multi-session message log
 CLAIMS_NAME = "backlog-claims.json"  # live task claims, in the git common dir — see build.py
 DECISION_MODES = ("ask", "auto")
 NEEDS_VALUES = ("research", "decision", "external", "input")
@@ -446,17 +448,111 @@ def waiting_summary(backlog_dir: Path):
 
 # ---- live claims (written by build.py --claim; read-only here) ----
 
+def _runtime_path(backlog_dir: Path, name: str, fallback: str) -> Path:
+    """Runtime state lives in the git common dir (shared by worktrees); see build.py."""
+    out = _git(backlog_dir, "rev-parse", "--git-common-dir")
+    if out and out.strip():
+        return (backlog_dir / out.strip()).resolve() / name
+    return backlog_dir / fallback
+
+
 def live_claims(backlog_dir: Path) -> dict:
     """{task_id: claim} for claims whose Claude process is still alive."""
-    out = _git(backlog_dir, "rev-parse", "--git-common-dir")
-    path = (backlog_dir / out.strip()).resolve() / CLAIMS_NAME if out and out.strip() \
-        else backlog_dir / ".claims"
+    path = _runtime_path(backlog_dir, CLAIMS_NAME, ".claims")
     try:
         claims = json.loads(path.read_text())
     except (OSError, ValueError):
         return {}
     return {t: c for t, c in claims.items()
             if isinstance(c, dict) and (not c.get("pid") or _pid_alive(c["pid"]))}
+
+
+IDLE_SECS = 30 * 60  # keep equal to build.py
+
+
+def _idle_secs(info: dict) -> float:
+    """Seconds since the host session transcript last changed — mtime only, contents are
+    never read and the path is never sent to the board."""
+    try:
+        return max(0.0, time.time() - os.stat(info["transcript"]).st_mtime)
+    except (KeyError, OSError, TypeError):
+        return 0.0
+
+
+def read_bus(backlog_dir: Path, limit: int = 100) -> dict:
+    """Multi-session bus state for the dashboard (written by build.py): live sessions
+    (lead first), held locks, last `limit` messages."""
+    try:
+        data = json.loads(_runtime_path(backlog_dir, SESSIONS_NAME, ".sessions").read_text())
+    except (OSError, ValueError):
+        data = {}
+
+    def live(d):
+        return {k: v for k, v in (d or {}).items()
+                if isinstance(v, dict) and (not v.get("pid") or _pid_alive(v["pid"]))}
+    sessions, locks = live(data.get("sessions")), live(data.get("locks"))
+    claims = live_claims(backlog_dir)
+    idle = {k: _idle_secs(v) for k, v in sessions.items()}
+    # same rule as build.py _lead: oldest ACTIVE session leads, else oldest live
+    pool = {k: v for k, v in sessions.items() if idle[k] <= IDLE_SECS} or sessions
+    lead = min(pool, key=lambda k: (pool[k].get("started", ""), k), default=None)
+    try:
+        lines = _runtime_path(backlog_dir, BUS_NAME, ".bus").read_text().splitlines()[-limit:]
+    except OSError:
+        lines = []
+    msgs = []
+    for ln in lines:
+        try:
+            msgs.append(json.loads(ln))
+        except ValueError:
+            pass
+    return {
+        "lead": lead,
+        "sessions": [
+            {"key": k, "lead": k == lead, "branch": s.get("branch", ""), "path": s.get("path", ""),
+             "session_id": s.get("session_id", ""), "started": s.get("started", ""),
+             "idle": int(idle[k]),
+             "tasks": sorted(t for t, c in claims.items()
+                             if (s.get("pid") and c.get("pid") == s["pid"])
+                             or (s.get("session_id") and c.get("session_id") == s["session_id"]))}
+            for k, s in sorted(sessions.items(), key=lambda kv: (kv[0] != lead, kv[1].get("started", "")))],
+        "locks": [{"name": n, "branch": v.get("branch", ""), "since": v.get("since", ""),
+                   "note": v.get("note", "")} for n, v in sorted(locks.items())],
+        "messages": msgs,
+    }
+
+
+def bus_hook(backlog_dir: Path, event: str):
+    """Forward a hook event to build.py (sole writer of the bus). A fresh worktree has no
+    gitignored build.py, so use the main worktree's, pointed at this worktree's backlog dir
+    via BACKLOG_DIR. PostToolUse is opt-in via {"bus_live": true}. Calls made inside a
+    subagent are skipped: it shares its parent's session, and reading would advance the
+    parent's cursor so the parent never sees the messages."""
+    if event == "PostToolUse" and not _read_config(backlog_dir).get("bus_live"):
+        return
+    if event == "SessionEnd" and _hook_stdin_field("reason") == "clear":
+        return
+    if event in ("PostToolUse", "UserPromptSubmit") and _hook_stdin_field("agent_id"):
+        return
+    build = backlog_dir / "build.py"
+    if not build.is_file():
+        main = _main_equivalent(backlog_dir)
+        build = main / "build.py" if main else build
+        if not build.is_file():
+            return
+    env = dict(os.environ, BACKLOG_DIR=str(backlog_dir))
+    sid = _hook_stdin_field("session_id")
+    if sid:
+        env.setdefault("CLAUDE_CODE_SESSION_ID", sid)
+    if _hook_stdin_field("transcript_path"):
+        env["BACKLOG_TRANSCRIPT"] = str(_hook_stdin_field("transcript_path"))
+    try:
+        r = subprocess.run([sys.executable, str(build), "--hook", event], capture_output=True,
+                           text=True, timeout=4, check=False, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if r.stdout:
+        print(r.stdout, end="")
 
 
 def active_sessions(backlog_dir: Path):
@@ -709,6 +805,13 @@ class BoardState:
         if adr.is_file():
             st = adr.stat()
             fp[str(adr)] = (st.st_mtime_ns, st.st_size)
+        # claims / sessions / bus change without any .md changing — watch them too
+        for name, fb in ((CLAIMS_NAME, ".claims"), (SESSIONS_NAME, ".sessions"), (BUS_NAME, ".bus")):
+            try:
+                st = _runtime_path(self.backlog_dir, name, fb).stat()
+                fp[name] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
         return fp
 
     def _poll_once(self, bump=True):
@@ -787,6 +890,7 @@ class BoardState:
                 for t in tasks
             ],
             "adr": adr_text,
+            "bus": read_bus(self.backlog_dir),
         }
 
 
@@ -1843,6 +1947,10 @@ def main(argv=None):
                          help="SessionStart hook path: one line naming tasks other live "
                               "sessions have claimed — emits hookSpecificOutput JSON, "
                               "nothing otherwise")
+    parser.add_argument("--bus-hook", metavar="EVENT", default=None,
+                         help="multi-session bus: forward a hook event (SessionStart, "
+                              "UserPromptSubmit, PostToolUse, SessionEnd) to build.py — "
+                              "emits hookSpecificOutput JSON when other sessions said something")
     parser.add_argument("--quiet", action="store_true",
                          help="exit 0 with no output for the \"no backlog dir found\" case, "
                               "and (with --stop/--session-end) the \"not running\" case — for a hook "
@@ -1879,6 +1987,9 @@ def main(argv=None):
 
     if args.active_sessions:
         return active_sessions(backlog_dir)
+
+    if args.bus_hook:
+        return bus_hook(backlog_dir, args.bus_hook)
 
     if args.session_end:
         return session_end(backlog_dir, quiet=args.quiet)

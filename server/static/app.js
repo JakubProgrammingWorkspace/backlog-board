@@ -339,12 +339,33 @@
 
   // ---- render + fetch ----
 
+  // ---- activity: sessions, locks and the agents' message feed (read-only) ----
+  function renderActivity() {
+    const bus = state.data.bus || { sessions: [], locks: [], messages: [] };
+    const sess = bus.sessions.map((s) =>
+      `<div class="sess${s.lead ? " lead" : ""}"><b>${s.lead ? "\u{1F451} " : ""}${escapeHtml(s.branch || "?")}</b>` +
+      `<span class="dim">${escapeHtml(String(s.session_id || s.key).slice(0, 8))}` +
+      `${s.idle >= 300 ? " \u00b7 idle " + Math.round(s.idle / 60) + "m" : ""}</span>` +
+      (s.tasks.length ? `<div>${s.tasks.map(escapeHtml).join(", ")}</div>` : "") + "</div>").join("");
+    const locks = bus.locks.map((l) =>
+      `<div class="lock">\u{1F512} <b>${escapeHtml(l.name)}</b> ${escapeHtml(l.branch)}` +
+      `<div class="dim">${escapeHtml(l.note)}</div></div>`).join("");
+    el("#activity-sessions").innerHTML =
+      `<h3>Sessions</h3>${sess || '<p class="dim">none live</p>'}${locks ? "<h3>Locks</h3>" + locks : ""}`;
+    el("#activity-feed").innerHTML = bus.messages.slice().reverse().map((m) =>
+      `<li class="msg k-${escapeHtml(m.kind)}${m.reply_to ? " reply" : ""}">${m.reply_to ? "\u21b3 " : ""}<span class="dim">${escapeHtml((m.ts || "").slice(11, 16))}</span> ` +
+      `<b>${escapeHtml(m.branch || "?")}</b> <i>${escapeHtml(m.kind)}</i> ${escapeHtml(m.text || "")}` +
+      (m.commit ? ` <code>@${escapeHtml(m.commit)}${m.dirty ? "+dirty" : ""}</code>` : "") + (m.task ? ` <code>${escapeHtml(m.task)}</code>` : "") + "</li>").join("") ||
+      '<li class="dim">No messages yet. Agents post with build.py --say.</li>';
+  }
+
   function renderAll() {
     projectNameEl.textContent = state.data.project || "Backlog";
     renderEpicFilterOptions();
     renderBoard();
     renderEpics();
     renderAdr();
+    renderActivity();
     if (state.openId) {
       const kind = state.openId.startsWith("E-") ? "epic" : "task";
       const stillExists = (kind === "task" ? state.data.tasks : state.data.epics)
