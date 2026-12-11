@@ -354,9 +354,9 @@
       `<h3>Sessions</h3>${sess || '<p class="dim">none live</p>'}${locks ? "<h3>Locks</h3>" + locks : ""}`;
     el("#activity-feed").innerHTML = bus.messages.slice().reverse().map((m) =>
       `<li class="msg k-${escapeHtml(m.kind)}${m.reply_to ? " reply" : ""}">${m.reply_to ? "\u21b3 " : ""}<span class="dim">${escapeHtml((m.ts || "").slice(11, 16))}</span> ` +
-      `<b>${escapeHtml(m.branch || "?")}</b> <i>${escapeHtml(m.kind)}</i> ${escapeHtml(m.text || "")}` +
+      `<b>${escapeHtml(m.branch || "?")}</b> <i>${escapeHtml(m.kind)}</i>${m.to ? " → <b>" + escapeHtml(m.to) + "</b>" : ""} ${escapeHtml(m.text || "")}` +
       (m.commit ? ` <code>@${escapeHtml(m.commit)}${m.dirty ? "+dirty" : ""}</code>` : "") + (m.task ? ` <code>${escapeHtml(m.task)}</code>` : "") + "</li>").join("") ||
-      '<li class="dim">No messages yet. Agents post with build.py --say.</li>';
+      '<li class="dim">No messages yet. Agent messages (SendMessage) appear here.</li>';
   }
 
   function renderAll() {

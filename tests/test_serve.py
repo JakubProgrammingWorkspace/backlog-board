@@ -1,3 +1,4 @@
+import json
 import subprocess
 from datetime import date, timedelta
 from pathlib import Path
@@ -255,3 +256,22 @@ def test_team_flag_turns_automation_off_but_explicit_wins(serve, backlog):
     (backlog / "board.config.json").write_text('{"team": true, "archive_enabled": true}')
     assert serve.configured_archive_enabled(backlog) is True
     assert serve.configured_review_auto_accept(backlog) is False
+
+
+def test_server_stops_when_all_sessions_died(serve, backlog):
+    reg = backlog / serve.SESSIONS_FILENAME
+    state = serve.BoardState(backlog.parent, backlog)
+    assert not state.orphan_check() and not state.orphan_check()  # started by hand: no registry, keeps running
+    alive = subprocess.Popen(["sleep", "30"])
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    try:
+        reg.write_text(json.dumps({"pids": [alive.pid]}))
+        assert not state.orphan_check()
+        reg.write_text(json.dumps({"pids": [dead.pid]}))
+        assert not state.orphan_check()  # first empty check: maybe a session is just starting
+        assert state.orphan_check()  # second in a row: every session is gone
+        reg.write_text(json.dumps({"pids": [alive.pid]}))
+        assert not state.orphan_check()  # a live session resets the count
+    finally:
+        alive.kill()

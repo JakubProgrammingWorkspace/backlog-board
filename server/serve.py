@@ -58,6 +58,7 @@ BACKLOG_DIR_MARKER = ".backlogrc.json"  # fixed name, lives at the project root,
                                          # when the data dir's own name is taken by something
                                          # else in the project
 POLL_INTERVAL_SECONDS = 0.7
+ORPHAN_CHECK_SECONDS = 60  # how often the server checks that some Claude session still has it open
 HEARTBEAT_SECONDS = 15
 
 CHECKBOX_RE = re.compile(r"^\s*-\s*\[([ xX])\]", re.MULTILINE)
@@ -522,25 +523,71 @@ def read_bus(backlog_dir: Path, limit: int = 100) -> dict:
     }
 
 
+# Bash commands that change the checkout, containers or database. ponytail: regex heuristic,
+# a miss only delays the peer reminder to the next write.
+WRITE_CMD_RE = re.compile(
+    r"\bgit\s+(checkout|switch|commit|merge|rebase|reset|stash|pull)\b"
+    r"|\bdocker[ -]compose\b.*\b(up|down|restart|run)\b|\bdocker\s+(restart|rm|stop|run)\b"
+    r"|\bmake\s+(up|down)\b|manage\.py\s+migrate\b|(^|[;&|]\s*)(rm|mv)\s|\bsed\s+-i"
+    r"|(?<![0-9&])>(?!&|\s*/dev/null)")
+
+
+def _write_target(payload: dict):
+    """What a PreToolUse call is about to change (file path or command), or None for a read."""
+    name, inp = payload.get("tool_name"), payload.get("tool_input") or {}
+    if name in ("Edit", "Write", "NotebookEdit"):
+        return str(inp.get("file_path") or inp.get("notebook_path") or name)
+    cmd = str(inp.get("command", "")) if name == "Bash" else ""
+    return " ".join(cmd.split())[:80] if cmd and WRITE_CMD_RE.search(cmd) else None
+
+
+def _peer_reminder_due(backlog_dir: Path) -> bool:
+    """True when a live session other than ours exists that ours was not yet told about.
+    Reads only the small sessions file, so a session working alone pays one JSON read."""
+    try:
+        data = json.loads(_runtime_path(backlog_dir, SESSIONS_NAME, ".sessions").read_text())
+    except (OSError, ValueError):
+        return False
+    sessions = data.get("sessions") or {}
+    pid = current_claude_pid()
+    me = str(pid) if pid else (_hook_stdin_field("session_id") or "manual")
+    others = {k for k, v in sessions.items()
+              if k != me and isinstance(v, dict) and (not v.get("pid") or _pid_alive(v["pid"]))}
+    return bool(others - set((sessions.get(me) or {}).get("nudged") or []))
+
+
 def bus_hook(backlog_dir: Path, event: str):
     """Forward a hook event to build.py (sole writer of the bus). A fresh worktree has no
     gitignored build.py, so use the main worktree's, pointed at this worktree's backlog dir
-    via BACKLOG_DIR. PostToolUse is opt-in via {"bus_live": true}. Calls made inside a
-    subagent are skipped: it shares its parent's session, and reading would advance the
-    parent's cursor so the parent never sees the messages."""
-    if event == "PostToolUse" and not _read_config(backlog_dir).get("bus_live"):
-        return
+    via BACKLOG_DIR. PreToolUse forwards only a write while a peer is new to this session
+    (build.py then introduces the peers); PostToolUse only a SendMessage, logged for the
+    board. Subagent calls are skipped: a subagent shares its parent's session, and reading
+    would advance the parent's cursor so the parent never sees the messages."""
+    extra = {}
     if event == "SessionEnd" and _hook_stdin_field("reason") == "clear":
         return
-    if event in ("PostToolUse", "UserPromptSubmit") and _hook_stdin_field("agent_id"):
+    if event in ("PreToolUse", "UserPromptSubmit") and _hook_stdin_field("agent_id"):
         return
+    if event == "PreToolUse":
+        target = _write_target(_hook_stdin_payload())
+        if not target or not _peer_reminder_due(backlog_dir):
+            return
+        extra["BACKLOG_TOOL_TARGET"] = target
+    elif event == "PostToolUse":
+        inp = _hook_stdin_field("tool_input") or {}
+        if _hook_stdin_field("tool_name") != "SendMessage" or not isinstance(inp, dict):
+            return
+        event = "SendMessage"
+        extra["BACKLOG_MSG_TO"] = str(inp.get("to", ""))
+        extra["BACKLOG_MSG_TEXT"] = (str(inp.get("message") or "") or
+                                     "(asks to be told when this session is idle)")[:300]
     build = backlog_dir / "build.py"
     if not build.is_file():
         main = _main_equivalent(backlog_dir)
         build = main / "build.py" if main else build
         if not build.is_file():
             return
-    env = dict(os.environ, BACKLOG_DIR=str(backlog_dir))
+    env = dict(os.environ, BACKLOG_DIR=str(backlog_dir), **extra)
     sid = _hook_stdin_field("session_id")
     if sid:
         env.setdefault("CLAUDE_CODE_SESSION_ID", sid)
@@ -790,6 +837,10 @@ class BoardState:
         # the caller (run_foreground/launch_detached) already ran _run_sweeps once
         # before constructing this — today's sweep is done, only a later day needs one
         self._last_sweep_day = date.today()
+        self.on_orphan = None  # set by serve_with_lifecycle: stops the HTTP server
+        self._last_orphan_check = time.monotonic()
+        self._had_sessions = False
+        self._empty_checks = 0
         self._poll_once(bump=False)  # establish baseline, don't count it as a "change"
 
     def _fingerprint(self):
@@ -839,10 +890,29 @@ class BoardState:
         self._last_sweep_day = today
         _run_sweeps(self.backlog_dir)
 
+    def orphan_check(self) -> bool:
+        """True when every Claude session registered with this server has died without a
+        SessionEnd (kill -9, closed terminal), seen on two checks in a row — one check
+        could fall between a new session's start and its registration. A server started
+        by hand outside Claude never registered a session and never stops this way."""
+        try:
+            pids = json.loads((self.backlog_dir / SESSIONS_FILENAME).read_text()).get("pids", [])
+        except (OSError, ValueError, AttributeError):
+            pids = []
+        self._had_sessions = self._had_sessions or bool(pids)
+        orphaned = self._had_sessions and not any(_pid_alive(int(p)) for p in pids)
+        self._empty_checks = self._empty_checks + 1 if orphaned else 0
+        return self._empty_checks >= 2
+
     def watch_forever(self, stop_event: threading.Event):
         while not stop_event.is_set():
             self._maybe_daily_sweep()
             self._poll_once()
+            if time.monotonic() - self._last_orphan_check >= ORPHAN_CHECK_SECONDS:
+                self._last_orphan_check = time.monotonic()
+                if self.orphan_check() and self.on_orphan:
+                    self.on_orphan()
+                    return
             stop_event.wait(POLL_INTERVAL_SECONDS)
 
     def build_state_dict(self):
@@ -1198,6 +1268,7 @@ def make_server(project_root: Path, backlog_dir: Path, port: int):
 
 def serve_with_lifecycle(httpd: ThreadingHTTPServer, state: BoardState):
     stop_event = threading.Event()
+    state.on_orphan = httpd.shutdown  # called from the watch thread; serve_forever returns
     threading.Thread(target=state.watch_forever, args=(stop_event,), daemon=True).start()
     try:
         httpd.serve_forever(poll_interval=0.5)

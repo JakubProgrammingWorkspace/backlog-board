@@ -230,9 +230,10 @@ no `node_modules`.
   start registers its `CLAUDE_PID` in `backlog/.board-sessions` and each exit removes
   it — closing session A while B is still open leaves the board up for B. A session
   killed outright (`kill -9`, no `SessionEnd`) leaves a stale pid, which the next
-  start or exit prunes by liveness check — but if that was the last session and
-  nothing else starts or exits afterward, the board stays up until pruned; there's no
-  idle self-reap. `/clear` fires `SessionEnd` too, and is deliberately exempt — it's
+  start or exit prunes by liveness check. If that was the last session, the server
+  notices by itself: it checks every 60 s and stops after two checks in a row find no
+  live session (about two minutes). A server started by hand outside Claude registers
+  no session and is never stopped this way. `/clear` fires `SessionEnd` too, and is deliberately exempt — it's
   immediately followed by a `SessionStart`, so stopping there would just flap the
   server. `serve.py --stop` remains the manual, unconditional "shut it down now" — it
   ignores the registry (and clears it), safe to run even if nothing is running.
@@ -277,29 +278,37 @@ working tree, the later one moves into a `task/<id>` worktree. Claims disappear 
 the Claude process exits. A linked worktree reads the main worktree's
 `board.config.json` and `.backlogrc.json`, so settings follow you into it.
 
-**Session bus.** Sessions also talk through two more files in the git common dir:
-`backlog-sessions.json` (live sessions + named locks) and `backlog-bus.jsonl` (message
-log). Hooks register a session at start, deliver other sessions' messages on the next
-prompt, and remove it at end. `build.py --say "..."`, `--inbox`, `--sessions`,
-`--lock NAME --note why [--db NAME]` / `--unlock NAME` (e.g. `docker-tests`), and
-`--overlap [files] [--db NAME]` are the agent commands. `--overlap` checks other
-sessions, all git worktrees, their uncommitted and committed files, held locks and
-database-touching files, and ends in `SAFE`, `WARN` (merge-conflict risk) or `RISK`
-(can break a running test or shared database). The agent makes the call: it isolates
-with its own worktree, docker project and database, or waits, without asking you.
-The **lead** is just the oldest live session; when it exits the next-oldest takes over,
-announced on the bus. Dead processes drop their sessions and locks automatically. The
-board's **Activity** tab shows sessions, locks and the message feed. Set
-`"bus_live": true` in `board.config.json` to also deliver messages after every tool call
-(otherwise only on prompt submit). Kinds: `note`, `fact`, `warning`, `result` (auto-tagged with the commit it ran on),
-`question`, `reply`, `handoff`, `intent`; only these (plus lock/unlock) reach agents,
-capped per injection. `join`/`leave`/`lead` show on the board only. Subagents belong to
-their parent session and don't use the bus. Idle time comes from the modification time
-of Claude's own session transcript (contents are never read or sent to the board); the
-lead is the oldest session active in the last 30 minutes. Three small pid registries now exist (`.board-sessions` for the server, claims, and the bus
-sessions file); merging them is a possible later cleanup, deliberately not done because
-`.board-sessions` decides when the server stops. Messages carry `user`/`origin`/`visibility` fields,
-reserved so a chat bridge (Telegram, Discord, Signal) can later relay team traffic.
+**Agents talk to each other.** Sessions on one machine message each other with Claude
+Code's own `ListAgents` and `SendMessage`, the same way a session talks to its
+subagents. An idle session wakes up when a message arrives. To wait for a peer's heavy
+job (docker tests, migration, long calculation) an agent sends `SendMessage` with
+`notify_when_idle: true` and gets one notice when the peer finishes. It does not poll.
+The plugin adds what Claude Code lacks:
+
+- **Who works here.** Hooks keep `backlog-sessions.json` in the git common dir (live
+  sessions, branch, path, start time). At session start, and before the first edit (or
+  the first edit after a new session joins), the agent is told which other agents work
+  in this repo and how to reach them. A session that shares its checkout with another is
+  told to ask first or move into a `task/<id>` worktree. With no other session, nothing
+  is printed. The before-edit check reads one small JSON file and starts nothing else.
+- **A record.** Every `SendMessage` is logged to `backlog-bus.jsonl`, and the board's
+  **Activity** tab shows sessions and the conversation. The branch is refreshed on every
+  prompt, so the board shows the real one after a `git checkout -b`.
+- **Evidence.** `build.py --overlap [files] [--db NAME]` checks other sessions, every git
+  worktree, their uncommitted and committed files and database-touching files, and ends
+  in `SAFE`, `WARN` (merge-conflict risk) or `RISK` (can break a running test or shared
+  database).
+
+The protocol (announce work, warn before a heavy job, say when it is done, wait with
+`notify_when_idle`) is in the backlog skill. The **lead** is the oldest session active in
+the last 30 minutes; it settles conflicts. Idle time comes from the modification time of
+Claude's own session transcript (contents are never read or sent to the board).
+Subagents belong to their parent session. The older file-based commands (`--say`,
+`--inbox`, `--lock`/`--unlock`) still work but are deprecated. Three small pid
+registries exist (`.board-sessions` for the server, claims, and the bus sessions file);
+merging them is a possible later cleanup, deliberately not done because
+`.board-sessions` decides when the server stops. Messages carry `user`/`origin`/`visibility`
+fields, reserved so a chat bridge (Telegram, Discord, Signal) can later relay team traffic.
 
 ### Teams: what it takes to share the bus (not built yet)
 
@@ -391,7 +400,6 @@ it yourself if the team should share settings):
 |---|---|---|
 | `port` | `3201` | Board server port. Precedence: `--port` flag > this file > default. |
 | `host` | `"127.0.0.1"` | Address the server binds. `"0.0.0.0"` opens the board to the local network. The board has no auth, so anyone who can reach it can read it. Restart the server after a change. |
-| `bus_live` | `false` | Deliver bus messages from other sessions after every tool call (PostToolUse), not only on prompt submit. |
 | `review_after_days` | `1` | Age in working days (from `updated:`, weekends excluded) after which a `review` task auto-promotes to `done`. |
 | `team` | `false` | One switch for shared repos: makes `review_auto_accept`, `archive_enabled` and `auto_commit` default to `false`, so no teammate's board edits or commits task files on its own. Any of those keys set explicitly still wins. |
 | `review_auto_accept` | `true` (`false` with `team`) | Turns the automatic review-acceptance sweep off — `review` becomes a hard human-only gate. |

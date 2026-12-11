@@ -261,3 +261,146 @@ def test_trim_keeps_valid_jsonl(build, backlog, git_repo, monkeypatch):
         build.bus_append(backlog, "note", str(i))
     msgs = build.bus_read(backlog)
     assert 10 <= len(msgs) <= 13 and msgs[-1]["text"] == "39"
+
+
+# ---- agents talk via SendMessage: peer intro, reminder before edits, log, branch ----
+
+def _hook(build, backlog, event, capsys):
+    capsys.readouterr()
+    build.hook_output(backlog, event)
+    return capsys.readouterr().out
+
+
+def test_edit_reminder_same_checkout_once_then_on_new_peer(build, backlog, git_repo, monkeypatch, capsys):
+    a, b, c = _sleeper(), _sleeper(), _sleeper()
+    try:
+        _join_as(build, backlog, monkeypatch, a, "sa")
+        _join_as(build, backlog, monkeypatch, b, "sb")
+        monkeypatch.setenv("BACKLOG_TOOL_TARGET", "app.py")
+        out = _hook(build, backlog, "PreToolUse", capsys)
+        assert "shares YOUR checkout" in out and "SendMessage" in out and "app.py" in out
+        assert _hook(build, backlog, "PreToolUse", capsys) == ""  # told once
+        _join_as(build, backlog, monkeypatch, c, "sc")
+        _env(monkeypatch, b.pid, "sb")
+        assert "Other agents work in this repo" in _hook(build, backlog, "PreToolUse", capsys)
+    finally:
+        for p in (a, b, c):
+            p.kill()
+
+
+def test_edit_reminder_other_worktree_and_alone(build, backlog, git_repo, monkeypatch, capsys, tmp_path):
+    git_repo("commit", "-q", "--allow-empty", "-m", "init")
+    wt = tmp_path / "wt"
+    git_repo("worktree", "add", "-q", "-b", "task/x", str(wt))
+    (wt / "backlog" / "tasks").mkdir(parents=True)
+    a, b = _sleeper(), _sleeper()
+    try:
+        _join_as(build, backlog, monkeypatch, a, "sa")
+        assert _hook(build, backlog, "PreToolUse", capsys) == ""  # alone: silent
+        _join_as(build, wt / "backlog", monkeypatch, b, "sb")
+        _env(monkeypatch, a.pid, "sa")
+        out = _hook(build, backlog, "PreToolUse", capsys)
+        assert "task/x" in out and "shares YOUR checkout" not in out
+    finally:
+        a.kill()
+        b.kill()
+
+
+def test_session_start_introduces_peers(build, backlog, git_repo, monkeypatch, capsys):
+    a, b = _sleeper(), _sleeper()
+    try:
+        _env(monkeypatch, a.pid, "sa")
+        assert "Other agents" not in _hook(build, backlog, "SessionStart", capsys)
+        _env(monkeypatch, b.pid, "sb")
+        out = _hook(build, backlog, "SessionStart", capsys)
+        assert "Other agents work in this repo" in out and "notify_when_idle" in out
+    finally:
+        a.kill()
+        b.kill()
+
+
+def test_sendmessage_is_logged_not_injected(build, backlog, git_repo, monkeypatch, capsys):
+    a, b = _sleeper(), _sleeper()
+    try:
+        _join_as(build, backlog, monkeypatch, a, "sa")
+        _join_as(build, backlog, monkeypatch, b, "sb")
+        monkeypatch.setenv("BACKLOG_MSG_TO", "backlog-b9")
+        monkeypatch.setenv("BACKLOG_MSG_TEXT", "starting docker tests, ~10 min")
+        assert _hook(build, backlog, "SendMessage", capsys) == ""
+        m = build.bus_read(backlog)[-1]
+        assert m["kind"] == "msg" and m["to"] == "backlog-b9" and "docker" in m["text"]
+        _env(monkeypatch, a.pid, "sa")
+        assert build.inbox(backlog) == []  # the peer already got it through SendMessage
+    finally:
+        a.kill()
+        b.kill()
+
+
+def test_branch_change_updates_session(build, backlog, git_repo, monkeypatch, capsys):
+    git_repo("commit", "-q", "--allow-empty", "-m", "init")
+    a = _sleeper()
+    try:
+        _join_as(build, backlog, monkeypatch, a, "sa")
+        git_repo("checkout", "-q", "-b", "feat/x")
+        _hook(build, backlog, "UserPromptSubmit", capsys)
+        _hook(build, backlog, "UserPromptSubmit", capsys)
+        assert build.read_sessions(backlog)["sessions"][str(a.pid)]["branch"] == "feat/x"
+        changes = [m for m in build.bus_read(backlog) if m["kind"] == "branch-change"]
+        assert [m["text"] for m in changes] == ["main -> feat/x"]
+    finally:
+        a.kill()
+
+
+def test_serve_gates_pretooluse_and_forwards_sendmessage(serve, build, backlog, git_repo, monkeypatch):
+    calls = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kw):
+        if "--hook" not in cmd:
+            return real_run(cmd, **kw)
+        calls.append((cmd[-1], kw["env"]))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(serve.subprocess, "run", fake_run)
+    (backlog / "build.py").write_text("")
+    a, b = _sleeper(), _sleeper()
+
+    def call(event, **payload):
+        monkeypatch.setattr(serve, "_hook_stdin_cache", dict(session_id="sa", **payload))
+        serve.bus_hook(backlog, event)
+    try:
+        _join_as(build, backlog, monkeypatch, a, "sa")
+        call("PreToolUse", tool_name="Edit", tool_input={"file_path": "x.py"})
+        assert calls == []  # alone: build.py never started
+        _join_as(build, backlog, monkeypatch, b, "sb")
+        _env(monkeypatch, a.pid, "sa")
+        call("PreToolUse", tool_name="Bash", tool_input={"command": "ls -la"})
+        assert calls == []  # a read is not a write
+        call("PreToolUse", tool_name="Bash", tool_input={"command": "git checkout -b feat/y"})
+        assert calls[-1][0] == "PreToolUse" and calls[-1][1]["BACKLOG_TOOL_TARGET"] == "git checkout -b feat/y"
+        build.update_sessions(backlog, lambda d: d["sessions"][str(a.pid)].update(nudged=[str(b.pid)]))
+        call("PreToolUse", tool_name="Edit", tool_input={"file_path": "x.py"})
+        assert len(calls) == 1  # already told about b
+        call("PostToolUse", tool_name="Read", tool_input={"file_path": "x.py"})
+        call("PostToolUse", tool_name="SendMessage", tool_input={"to": "peer", "message": "done"})
+        assert len(calls) == 2 and calls[-1][0] == "SendMessage"
+        assert calls[-1][1]["BACKLOG_MSG_TO"] == "peer" and calls[-1][1]["BACKLOG_MSG_TEXT"] == "done"
+    finally:
+        a.kill()
+        b.kill()
+
+
+def test_killed_session_gets_leave_entry_once(build, backlog, git_repo, monkeypatch):
+    a, b = _sleeper(), _sleeper()
+    try:
+        _join_as(build, backlog, monkeypatch, a, "sa")
+        _join_as(build, backlog, monkeypatch, b, "sb")
+        b.kill()
+        b.wait()  # killed: no SessionEnd, no session_leave
+        _env(monkeypatch, a.pid, "sa")
+        build.read_sessions(backlog)
+        build.read_sessions(backlog)
+        gone = [m for m in build.bus_read(backlog) if m["kind"] == "leave"]
+        assert len(gone) == 1 and gone[0]["session_id"] == "sb" and gone[0]["pid"] == b.pid
+        assert "process gone" in gone[0]["text"]
+    finally:
+        a.kill()

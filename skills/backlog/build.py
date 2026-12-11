@@ -9,6 +9,7 @@ Usage:
     python3 backlog/build.py --claim T-x # atomically claim a task for this session (fails if a live session has it)
     python3 backlog/build.py --release T-x  # drop that claim
     python3 backlog/build.py --mine      # ids this session has claimed
+    # agents talk via Claude Code's SendMessage; --say/--reply/--inbox/--lock/--unlock are deprecated
     python3 backlog/build.py --say "text" [--kind note|fact|warning|result|question|handoff|intent] [--task T-x] [--files a,b]
     python3 backlog/build.py --reply MSG-ID "text"   # answer a message (id prefix from --inbox)
     python3 backlog/build.py --inbox     # messages from other sessions since you last looked
@@ -475,7 +476,7 @@ IDLE_SECS = 30 * 60  # a session silent this long can't lead while an active one
 # Kinds: agents post AGENT_KINDS; the rest are written by the tool itself. Only
 # INJECT_KINDS are put into other sessions' prompts (join/leave/lead are dashboard-only).
 AGENT_KINDS = ("note", "fact", "warning", "result", "question", "reply", "handoff", "intent")
-SYSTEM_KINDS = ("lock", "unlock", "join", "leave", "lead")
+SYSTEM_KINDS = ("lock", "unlock", "join", "leave", "lead", "msg", "branch-change")  # msg = a logged SendMessage
 INJECT_KINDS = AGENT_KINDS + ("lock", "unlock")
 FIRST_SEEN = 5      # unknown/trimmed cursor: show only the newest few, never replay the log
 MAX_INJECT = 20     # messages per injection
@@ -547,7 +548,9 @@ def bus_read(backlog_dir: Path) -> list:
 
 def update_sessions(backlog_dir: Path, fn):
     """fn(data) under flock; data = {"sessions": {key: info}, "locks": {name: info}, "lead": key}.
-    Dead pids are pruned from both on every call. A lead change is announced on the bus."""
+    Dead pids are pruned from both on every call; a session pruned that way (killed, no
+    SessionEnd) gets a `leave` entry so the board's feed shows it ended. A lead change is
+    announced on the bus."""
     path = _runtime_path(backlog_dir, SESSIONS_NAME, ".sessions")
     with path.open("a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -558,7 +561,9 @@ def update_sessions(backlog_dir: Path, fn):
             data = {}
         live = lambda d: {k: v for k, v in (d or {}).items()  # noqa: E731
                           if isinstance(v, dict) and (not v.get("pid") or _pid_alive(v["pid"]))}
-        data["sessions"], data["locks"] = live(data.get("sessions")), live(data.get("locks"))
+        before = data.get("sessions") or {}
+        data["sessions"], data["locks"] = live(before), live(data.get("locks"))
+        gone = [v for k, v in before.items() if isinstance(v, dict) and k not in data["sessions"]]
         result = fn(data)
         new_lead = _lead(data["sessions"])
         changed = new_lead != data.get("lead")
@@ -566,6 +571,9 @@ def update_sessions(backlog_dir: Path, fn):
         f.seek(0)
         f.truncate()
         f.write(json.dumps(data))
+    for s in gone:
+        bus_append(backlog_dir, "leave", "session ended (process gone)", pid=s.get("pid"),
+                   session_id=s.get("session_id", ""), branch=s.get("branch", "?"), path=s.get("path", ""))
     if changed and new_lead:
         s = data["sessions"][new_lead]
         bus_append(backlog_dir, "lead", f"lead is now {s.get('branch', '?')} "
@@ -606,6 +614,68 @@ def session_leave(backlog_dir: Path):
             del d["locks"][n]
     update_sessions(backlog_dir, go)
     bus_append(backlog_dir, "leave", "session left")
+
+
+def _mins_since(iso: str) -> int:
+    try:
+        return max(0, int((datetime.now() - datetime.fromisoformat(iso)).total_seconds() // 60))
+    except (TypeError, ValueError):
+        return 0
+
+
+def peer_intro(backlog_dir: Path, peers: dict) -> list:
+    """Context lines naming the other live sessions on this repo and how to talk to them.
+    Agents talk through Claude Code's own ListAgents/SendMessage, not through this file."""
+    here = str(backlog_dir.resolve().parent)
+    lines = ["Other agents work in this repo:"]
+    for s in sorted(peers.values(), key=lambda v: v.get("started", "")):
+        started = s.get("started", "")
+        lines.append(f"- {s.get('branch', '?')} ({s.get('path', '?')}, started {started[11:16]}, "
+                     f"{_mins_since(started)}m ago, idle {int(_idle_secs(s) // 60)}m)"
+                     + (" — shares YOUR checkout: ask it before editing, or EnterWorktree on "
+                        "task/<id> and run build.py --claim there" if s.get("path") == here else ""))
+    lines.append("Talk to them with SendMessage; find them with ListAgents (match the start time) and "
+                 "name repo, branch and files in your first message. Tell them before a heavy job "
+                 "(tests, migration, DB restart) and when it is done. To wait for theirs, send "
+                 "SendMessage with notify_when_idle: true, then keep working or end your turn. "
+                 "See 'Working next to other agents' in the backlog skill.")
+    return lines
+
+
+def sync_branch(backlog_dir: Path):
+    """Keep this session's branch (and its claims') current — it was recorded only at join,
+    so a `git checkout -b` mid-session left the board showing the old one."""
+    pid, sid = _me()
+    br = _branch(backlog_dir)
+
+    def go(d):
+        s = d["sessions"].get(_key(pid, sid))
+        if s and s.get("branch") != br:
+            old, s["branch"] = s.get("branch"), br
+            return (old,)
+    changed = update_sessions(backlog_dir, go)
+    if changed:
+        update_claims(backlog_dir, lambda c: [v.update(branch=br) for v in c.values() if _is_mine(v, pid, sid)])
+        bus_append(backlog_dir, "branch-change", f"{changed[0] or '?'} -> {br}")
+
+
+def edit_reminder(backlog_dir: Path, target: str) -> list:
+    """PreToolUse, before a write: introduce peers once per session, and again whenever a
+    peer this session was not told about has joined. Empty when there is nothing new."""
+    pid, sid = _me()
+    if _key(pid, sid) not in read_sessions(backlog_dir)["sessions"]:
+        session_join(backlog_dir)  # plugin installed mid-session: SessionStart never ran
+    sync_branch(backlog_dir)
+
+    def go(d):
+        s = d["sessions"].get(_key(pid, sid))
+        peers = {k: v for k, v in d["sessions"].items() if not _is_mine(v, pid, sid)}
+        if s is None or not set(peers) - set(s.get("nudged") or []):
+            return {}
+        s["nudged"] = sorted(peers)
+        return peers
+    peers = update_sessions(backlog_dir, go)
+    return [f"Before you change {target}:"] + peer_intro(backlog_dir, peers) if peers else []
 
 
 def _fmt_msg(m: dict) -> str:
@@ -763,7 +833,13 @@ def hook_output(backlog_dir: Path, event: str):
     """Print hook additionalContext JSON (nothing when there is nothing to say)."""
     if event == "SessionEnd":
         return session_leave(backlog_dir)
-    if event == "SessionStart":
+    if event == "SendMessage":  # PostToolUse: log the agent's message for the board, say nothing
+        bus_append(backlog_dir, "msg", os.environ.get("BACKLOG_MSG_TEXT", ""),
+                   to=os.environ.get("BACKLOG_MSG_TO", ""))
+        return
+    if event == "PreToolUse":
+        lines = edit_reminder(backlog_dir, os.environ.get("BACKLOG_TOOL_TARGET", "files"))
+    elif event == "SessionStart":
         session_join(backlog_dir)
         data = read_sessions(backlog_dir)
         pid, sid = _me()
@@ -771,7 +847,10 @@ def hook_output(backlog_dir: Path, event: str):
         others = [m for m in bus_read(backlog_dir)
                   if m.get("kind") in INJECT_KINDS and not _is_mine(m, pid, sid)][-FIRST_SEEN:]
         lines = []
-        if lead and len(data.get("sessions", {})) > 1:
+        peers = {k: v for k, v in data["sessions"].items() if not _is_mine(v, pid, sid)}
+        if peers:
+            lines += peer_intro(backlog_dir, peers)
+        if lead and peers:
             lines.append("Backlog bus: you are lead." if lead == _key(pid, sid)
                          else f"Backlog bus: lead session is {data['sessions'][lead].get('branch', '?')}.")
         lines += [f"Lock {n} held by {v.get('branch', '?')}: {v.get('note', '')}"
@@ -779,6 +858,8 @@ def hook_output(backlog_dir: Path, event: str):
         if others:
             lines += [PEER_NOTE] + render_messages(others)
     else:
+        if event == "UserPromptSubmit":
+            sync_branch(backlog_dir)
         lines = render_messages(inbox(backlog_dir))
         if lines:
             lines.insert(0, PEER_NOTE)
