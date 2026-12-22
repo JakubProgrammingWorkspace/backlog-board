@@ -22,6 +22,7 @@ import time
 import fcntl
 import signal
 import socket
+import socketserver
 import subprocess
 import argparse
 import threading
@@ -1257,11 +1258,19 @@ def _port_busy_message(port: int, backlog_dir: Path) -> str:
             f"{backlog_dir.name}/{CONFIG_FILENAME} (\"port\": N) or pass --port.")
 
 
+class BoardHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind calls socket.getfqdn(host). On 0.0.0.0 that reverse DNS
+        # lookup can take 5 s, so the SessionStart hook times out. Nothing reads the name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def make_server(project_root: Path, backlog_dir: Path, port: int):
     """Build the HTTPServer + its BoardState. Callers are expected to have already
     confirmed the port is free (_port_free) — this doesn't fall back to a different one."""
     state = BoardState(project_root, backlog_dir)
-    httpd = ThreadingHTTPServer((configured_host(backlog_dir), port), BoardRequestHandler)
+    httpd = BoardHTTPServer((configured_host(backlog_dir), port), BoardRequestHandler)
     httpd.board_state = state  # type: ignore[attr-defined]
     return httpd, state
 

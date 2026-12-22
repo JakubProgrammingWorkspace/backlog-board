@@ -275,3 +275,16 @@ def test_server_stops_when_all_sessions_died(serve, backlog):
         assert not state.orphan_check()  # a live session resets the count
     finally:
         alive.kill()
+
+
+def test_make_server_does_no_dns_lookup(serve, tmp_path, monkeypatch):
+    """A slow reverse DNS lookup here made the SessionStart hook time out."""
+    import socket
+
+    def fail(*args):
+        raise AssertionError("getfqdn called")
+
+    monkeypatch.setattr(socket, "getfqdn", fail)
+    (tmp_path / "backlog" / "tasks").mkdir(parents=True)
+    httpd, _ = serve.make_server(tmp_path, tmp_path / "backlog", 0)
+    httpd.server_close()
